@@ -6,6 +6,7 @@ import random
 from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import fcntl
 
 import numpy as np
 import pandas as pd
@@ -184,6 +185,7 @@ def main():
     parser.add_argument("--dataset", choices=DATASETS, required=True)
     parser.add_argument("--method", choices=["ce", "edl"], required=True)
     parser.add_argument("--runs", type=int, required=True)
+    parser.add_argument("--start_run", type=int, default=1)
     parser.add_argument("--data_dir", type=Path, required=True)
     parser.add_argument("--output_dir", type=Path, required=True)
     parser.add_argument("--ckpt", type=Path, default=None)
@@ -193,40 +195,60 @@ def main():
     parser.add_argument("--workers", type=int, default=2)
     args = parser.parse_args()
 
-    if not 1 <= args.runs <= 2**31 or args.epochs < 1 or args.batch_size < 1 or args.workers < 0:
-        parser.error("Invalid runs, epochs, batch size, or worker count.")
+    total_runs = 5
+    if not 1 <= args.start_run <= args.runs <= total_runs:
+        parser.error("--start_run and --runs must satisfy 1 <= start_run <= runs <= 5")
+    if args.epochs < 1 or args.batch_size < 1 or args.workers < 0:
+        parser.error("Invalid epochs, batch size, or worker count.")
 
     args.data_dir = args.data_dir.expanduser().resolve()
-    split = load_or_create_split(args)
-    seeds = sample_seeds(args.runs)
+    with (args.data_dir / "dataset_split.lock").open("a") as split_lock:
+        fcntl.flock(split_lock, fcntl.LOCK_EX)
+        split = load_or_create_split(args)
+
+    all_seeds = sample_seeds(total_runs)
+    seeds = all_seeds[args.start_run - 1:args.runs]
+    seed_order = {seed: index for index, seed in enumerate(all_seeds)}
+
     out = args.output_dir
     out.mkdir(parents=True, exist_ok=True)
+    lock_path = out.parent / f".{out.name}.lock"
 
-    prediction_frames, epoch_frames, result_frames = [], [], []
     print(f"Dataset: {args.dataset} | Method: {args.method} | Seeds: {seeds}", flush=True)
 
     for seed in seeds:
         print(f"\nTraining seed {seed}", flush=True)
         predictions, epochs, result = run_one(args, split, seed)
 
-        result_frames.append(result)
-        results = pd.concat(result_frames, ignore_index=True)
-        write_csv(results, out / "results_by_seed.csv")
+        with lock_path.open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
 
-        prediction_frames.append(predictions)
-        write_csv(pd.concat(prediction_frames, ignore_index=True), out / "predictions.csv")
+            for filename, frame in [
+                ("predictions.csv", predictions),
+                ("epoch_metrics.csv", epochs),
+                ("results_by_seed.csv", result),
+            ]:
+                path = out / filename
+                if path.is_file():
+                    previous = pd.read_csv(path, float_precision="round_trip")
+                    combined = replace_seed(previous, frame, seed)
+                else:
+                    combined = frame
 
-        epoch_frames.append(epochs)
-        write_csv(pd.concat(epoch_frames, ignore_index=True), out / "epoch_metrics.csv")
+                combined = combined.sort_values(
+                    "seed", key=lambda column: column.map(seed_order), kind="stable"
+                )
+                write_csv(combined, path)
 
-        row = result.iloc[0]
-        print(f"Seed {seed} | Best epoch: {int(row['best_epoch'])} | "
-              f"Val Dice: {row['val_dice']:.4f} | Val IoU: {row['val_iou']:.4f}", flush=True)
+            results = pd.read_csv(out / "results_by_seed.csv", float_precision="round_trip")
+            print(f"Saved seed {seed}. Completed {len(results)}/{total_runs}.", flush=True)
 
-    summary = results[METRICS].agg(["mean", "std"]).T.rename_axis("metric").reset_index()
-    summary.insert(0, "runs", len(results))
-    write_csv(summary, out / "results_mean_sd.csv")
-    print(f"\nSaved to {out}")
+            if results["seed"].tolist() == all_seeds:
+                summary = results[METRICS].agg(["mean", "std"]).T
+                summary = summary.rename_axis("metric").reset_index()
+                summary.insert(0, "runs", len(results))
+                write_csv(summary, out / "results_mean_sd.csv")
+                print(f"Five-seed summary saved to {out}", flush=True)
 
 
 if __name__ == "__main__":
