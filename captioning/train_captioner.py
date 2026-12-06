@@ -14,7 +14,7 @@ from sacrebleu.metrics import BLEU
 from bert_score import score as bert_score
 from transformers import AutoModelForCausalLM
 
-from caption.captioner_vit import load_captioning_model
+from captioning.captioner_vit import load_captioning_model
 
 
 # ==================== CONFIG ====================
