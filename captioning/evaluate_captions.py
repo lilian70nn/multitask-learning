@@ -10,6 +10,7 @@ from transformers import AutoTokenizer, AutoModelForCausalLM
 
 parser = argparse.ArgumentParser(description="LLM-based caption evaluation")
 parser.add_argument("--csv_path", type=Path, required=True, help="Path to predictions CSV")
+parser.add_argument("--batch_size", type=int, default=4)
 args = parser.parse_args()
 
 CSV_PATH = args.csv_path.expanduser().resolve()
@@ -20,7 +21,10 @@ if not CSV_PATH.is_file():
 
 MODEL = "Qwen/Qwen2.5-7B-Instruct"
 
-tokenizer = AutoTokenizer.from_pretrained(MODEL)
+tokenizer = AutoTokenizer.from_pretrained(MODEL, padding_side="left")
+if tokenizer.pad_token is None:
+    tokenizer.pad_token = tokenizer.eos_token
+
 model = AutoModelForCausalLM.from_pretrained(MODEL, torch_dtype=torch.bfloat16).to("cuda")
 model.eval()
 
@@ -46,25 +50,31 @@ Return only a valid JSON object with two integer fields: consistency_score and c
 """
 
 @torch.inference_mode()
-def evaluate(reference, prediction):
-    messages = [
-        {"role": "system", "content": PROMPT},
-        {"role": "user", "content": json.dumps({"reference": reference, "prediction": prediction}, ensure_ascii=False)}
-    ]
+def evaluate_batch(pairs):
+    texts = []
 
-    text = tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
-    inputs = tokenizer(text, return_tensors="pt").to("cuda")
-    outputs = model.generate(**inputs, max_new_tokens=128, do_sample=False)
-    response = tokenizer.decode(outputs[0, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+    for reference, prediction in pairs:
+        messages = [
+            {"role": "system", "content": PROMPT},
+            {"role": "user", "content": json.dumps({"reference": reference, "prediction": prediction}, ensure_ascii=False)}
+        ]
+        texts.append(tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True))
 
-    start = response.index("{")
-    end = response.rindex("}") + 1
-    result = json.loads(response[start:end])
+    inputs = tokenizer(texts, padding=True, return_tensors="pt").to("cuda")
+    outputs = model.generate(**inputs, max_new_tokens=128, do_sample=False, pad_token_id=tokenizer.pad_token_id)
+    responses = tokenizer.batch_decode(outputs[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
 
-    assert result["consistency_score"] in [0, 1, 2]
-    assert result["contradiction"] in [0, 1]
+    results = []
+    for response in responses:
+        start = response.index("{")
+        end = response.rindex("}") + 1
+        result = json.loads(response[start:end])
+        assert result["consistency_score"] in [0, 1, 2]
+        assert result["contradiction"] in [0, 1]
+        results.append(result)
 
-    return result
+    return results
+
 
 # Load predictions
 df = pd.read_csv(CSV_PATH)
@@ -92,27 +102,30 @@ print(f"Output: {OUTPUT_PATH}")
 print(f"Total predictions: {len(df)}")
 print(f"Already evaluated: {len(completed)}")
 
-# Evaluate and save each prediction
+pending = [row for row in df.to_dict("records") if (row["baseline"], row["seed"], row["image_id"]) not in completed]
+
 with OUTPUT_PATH.open("a", newline="", encoding="utf-8") as f:
     writer = csv.DictWriter(f, fieldnames=fields)
 
     if f.tell() == 0:
         writer.writeheader()
 
-    for row in tqdm(df.to_dict("records"), desc="Evaluating captions"):
-        key = (row["baseline"], row["seed"], row["image_id"])
+    with tqdm(total=len(df), initial=len(completed), desc="Evaluating captions") as pbar:
+        for i in range(0, len(pending), args.batch_size):
+            batch = pending[i:i + args.batch_size]
+            pairs = [(row["reference"], row["prediction"]) for row in batch]
+            missing = list(dict.fromkeys(pair for pair in pairs if pair not in cache))
 
-        if key in completed:
-            continue
+            if missing:
+                scores = evaluate_batch(missing)
+                cache.update(zip(missing, scores))
 
-        pair = (row["reference"], row["prediction"])
+            for row, pair in zip(batch, pairs):
+                writer.writerow({**row, **cache[pair]})
+                completed.add((row["baseline"], row["seed"], row["image_id"]))
+                f.flush()
 
-        if pair not in cache:
-            cache[pair] = evaluate(*pair)
-
-        writer.writerow({**row, **cache[pair]})
-        f.flush()
-        completed.add(key)
+            pbar.update(len(batch))
 
 # Calculate metrics for each seed
 evaluated = pd.read_csv(OUTPUT_PATH)
