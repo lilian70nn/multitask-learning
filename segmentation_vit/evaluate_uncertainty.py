@@ -11,7 +11,7 @@ FILES = {
     ("HyperKvasir", "EDL"): Path("/dss/dsshome1/07/ra58bim2/mtl_data/segmentation/vit_gastronet_dino_edl_polyp/multiseed/predictions.csv"),
 }
 
-OUT = Path("uncertainty_results")
+OUT = Path("/dss/dsshome1/07/ra58bim2/mtl_data/segmentation/uncertainty_results")
 OUT.mkdir(parents=True, exist_ok=True)
 
 THRESHOLDS = [0.3, 0.5, 0.7]
